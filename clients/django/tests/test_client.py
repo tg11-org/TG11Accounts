@@ -9,6 +9,7 @@ import time
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
 from tests.conftest import CLIENT_ID, ISSUER, FakeIdP
 from tg11_auth import conf, services
@@ -155,7 +156,8 @@ def test_resolve_refuses_unverified_email_match():
 
 
 @pytest.mark.django_db
-def test_resolve_matches_email_case_insensitively():
+def test_resolve_matches_email_case_insensitively(settings):
+    settings.TG11_AUTH_LOCAL_EMAIL_VERIFIED = "tests.test_views._locally_verified"
     existing = User.objects.create_user("x", email="Mixed@Case.Test", password="pw")
     user, created, link = services.resolve_user(Claims(subject="sub-1", email="mixed@case.test", email_verified=True))
     assert user.pk == existing.pk and not created
@@ -163,13 +165,59 @@ def test_resolve_matches_email_case_insensitively():
 
 
 @pytest.mark.django_db
-def test_resolve_refuses_inactive_local_user():
+def test_resolve_refuses_inactive_local_user(settings):
+    settings.TG11_AUTH_LOCAL_EMAIL_VERIFIED = "tests.test_views._locally_verified"
     existing = User.objects.create_user("x", email="a@b.test", password="pw")
     services.resolve_user(Claims(subject="sub-1", email="a@b.test", email_verified=True))
     existing.is_active = False
     existing.save()
     with pytest.raises(services.AccountDisabled):
         services.resolve_user(Claims(subject="sub-1", email="a@b.test", email_verified=True))
+
+
+def test_local_email_verified_reads_the_user_model():
+    class Stamped:
+        email_verified_at = None
+
+    class Flagged:
+        email_verified = False
+
+    class Method:
+        def email_verified(self):                    # truthy, but says nothing
+            return False
+
+    assert not services.local_email_is_verified(object(), "a@b.test")
+    assert not services.local_email_is_verified(Method(), "a@b.test")
+    user = Stamped()
+    assert not services.local_email_is_verified(user, "a@b.test")
+    user.email_verified_at = timezone.now()
+    assert services.local_email_is_verified(user, "a@b.test")
+    user = Flagged()
+    assert not services.local_email_is_verified(user, "a@b.test")
+    user.email_verified = True
+    assert services.local_email_is_verified(user, "a@b.test")
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_local_email_verified_asks_allauth_about_that_address(monkeypatch, verified):
+    asked = {}
+
+    class Rows:
+        def filter(self, **kwargs):
+            asked.update(kwargs)
+            return self
+
+        def exists(self):
+            return verified
+
+    class EmailAddress:
+        _default_manager = Rows()
+
+    monkeypatch.setattr(services.apps, "is_installed", lambda name: name == "allauth.account")
+    monkeypatch.setattr(services.apps, "get_model", lambda *a: EmailAddress)
+    user = object()
+    assert services.local_email_is_verified(user, "a@b.test") is verified
+    assert asked == {"user": user, "email__iexact": "a@b.test", "verified": True}
 
 
 @pytest.mark.django_db

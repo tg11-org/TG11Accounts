@@ -80,7 +80,20 @@ def test_second_login_matches_on_subject_not_email(client, idp, start_login):
     assert link.last_login_at is not None
 
 
-def test_verified_email_links_existing_account(client, idp, start_login):
+def _locally_verified(user):
+    return True
+
+
+def _locally_unverified(user):
+    return False
+
+
+def _verified_check_explodes(user):
+    raise RuntimeError("check bug")
+
+
+def test_verified_email_links_existing_account(client, idp, start_login, settings):
+    settings.TG11_AUTH_LOCAL_EMAIL_VERIFIED = "tests.test_views._locally_verified"
     existing = User.objects.create_user("oldtimer", email="New@Example.Test", password="pw")
     resp = _callback(client, start_login())
     assert resp.status_code == 302
@@ -119,8 +132,29 @@ def test_unverified_email_refuses_to_merge(client, idp, start_login):
     assert existing.has_usable_password()
 
 
+@pytest.mark.parametrize("check", [
+    None,                                            # stock auth.User: nothing records verification
+    "tests.test_views._locally_unverified",
+    "tests.test_views._verified_check_explodes",     # a broken check fails closed
+    "tests.test_views.no_such_function",
+])
+def test_unverified_local_email_refuses_to_link(client, idp, start_login, settings, check):
+    """TG11 proved the address, but whoever made the local account never did."""
+    if check:
+        settings.TG11_AUTH_LOCAL_EMAIL_VERIFIED = check
+    existing = User.objects.create_user("oldtimer", email="new@example.test", password="pw")
+
+    resp = _callback(client, start_login())
+    assert resp.status_code == 409
+    assert b"never confirmed" in resp.content
+    assert not TG11IdentityLink.objects.exists()
+    assert "_auth_user_id" not in client.session
+    assert User.objects.get() == existing            # and no duplicate either
+
+
 def test_autolink_can_be_switched_off(client, idp, start_login, settings):
     settings.TG11_AUTH_AUTOLINK_VERIFIED_EMAIL = False
+    settings.TG11_AUTH_LOCAL_EMAIL_VERIFIED = "tests.test_views._locally_verified"
     User.objects.create_user("oldtimer", email="new@example.test", password="pw")
     assert _callback(client, start_login()).status_code == 409
     assert not TG11IdentityLink.objects.exists()

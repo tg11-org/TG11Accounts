@@ -17,6 +17,11 @@ Optional behaviour:
     TG11_AUTH_AUTOCREATE                True   create a local user for a new sub
     TG11_AUTH_AUTOLINK_VERIFIED_EMAIL   True   link to an existing local account
                                                when the IdP asserts email_verified
+                                               and the address was verified here too
+    TG11_AUTH_LOCAL_EMAIL_VERIFIED      ""     "myapp.auth.email_is_verified"; only
+                                               needed when the user model has no
+                                               email_verified_at / email_verified
+                                               and allauth is not installed
     TG11_AUTH_REQUIRE_ACTIVE_STATE      True   refuse suspended/limited TG11 accounts
     TG11_AUTH_PROFILE_HOOK              ""     "myapp.auth.on_tg11_login"
     TG11_AUTH_LOGIN_GUARD               ""     "myapp.auth.refuse_if_local_2fa"
@@ -68,6 +73,16 @@ def autocreate() -> bool:
 
 def autolink_verified_email() -> bool:
     return bool(get("TG11_AUTH_AUTOLINK_VERIFIED_EMAIL", True))
+
+
+def local_email_verified() -> Optional[Any]:
+    """Callable the application supplies to say whether *it* verified the
+    address on one of its own accounts:
+
+        def email_is_verified(user) -> bool: ...
+    """
+    path = get("TG11_AUTH_LOCAL_EMAIL_VERIFIED") or ""
+    return import_string(path) if path else None
 
 
 def require_active_state() -> bool:
