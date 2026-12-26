@@ -6,14 +6,15 @@ The rules, in order, and why:
 
 1. **A link for this `sub` exists** → that local user. The `sub` is the only
    identifier we trust; email and username change.
-2. **No link, but a local account has the same email AND the provider asserts
-   `email_verified`** → link them (`verified_email`). The provider proving
-   control of the address is what makes this safe.
-3. **No link, a local account has the same email, but the email is NOT
-   verified** → refuse. `LinkRequired` is raised and the user is asked to sign
-   in locally and link from their settings. Never merge on an unverified
-   address: anyone could register that address at the IdP and walk into the
-   account.
+2. **No link, but a local account has the same email, the provider asserts
+   `email_verified`, AND this application verified the address on that account
+   too** → link them (`verified_email`). Both sides proving control of the same
+   address is what makes this safe.
+3. **No link, a local account has the same email, but either side has NOT
+   verified it** → refuse. `LinkRequired` is raised and the user is asked to
+   sign in locally and link from their settings. An address nobody proved says
+   nothing about who owns the account. An application that keeps no record of
+   verification counts as "not verified".
 4. **Nothing matches** → create a local account (`oidc_login`), or refuse if the
    application has auto-creation switched off.
 
@@ -25,8 +26,10 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
+from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -58,6 +61,19 @@ class LinkRequired(AuthError):
         )
 
 
+class LocalEmailUnverified(LinkRequired):
+    """The provider verified the address, but this application never did, so
+    whoever made the local account may not be the person who owns the address."""
+
+    def __init__(self, email: str):
+        super().__init__(email)
+        self.args = (
+            f"An account with {email} already exists here, but that address was never confirmed on it. "
+            "Sign in to it the usual way (reset its password if you need to), then link TG11 from your "
+            "account settings - we will not merge accounts automatically.",
+        )
+
+
 class AccountDisabled(AuthError):
     pass
 
@@ -81,6 +97,29 @@ def _user_by_email(email: str):
     if not hasattr(User, field) and not any(f.name == field for f in User._meta.fields):
         return None
     return User._default_manager.filter(**{f"{field}__iexact": email}).order_by("pk").first()
+
+
+def local_email_is_verified(user, email: str) -> bool:
+    """Did *this application* prove that `user` controls `email`?
+
+    ``TG11_AUTH_LOCAL_EMAIL_VERIFIED`` decides when it is set. Otherwise the
+    usual places are read: allauth's EmailAddress, then `email_verified_at` or
+    `email_verified` on the user. Anything unknown, or a check that fails, is
+    "no" - the caller refuses to link rather than guessing.
+    """
+    try:
+        check = conf.local_email_verified()
+        if check is not None:
+            return check(user) is True
+        if apps.is_installed("allauth.account"):
+            EmailAddress = apps.get_model("account", "EmailAddress")
+            return EmailAddress._default_manager.filter(user=user, email__iexact=email, verified=True).exists()
+    except Exception:
+        log.exception("tg11_auth: could not check local email verification; treating it as unverified")
+        return False
+    if hasattr(user, "email_verified_at"):
+        return isinstance(user.email_verified_at, datetime)
+    return getattr(user, "email_verified", False) is True
 
 
 USERNAME_SAFE = re.compile(r"[^a-z0-9_]+")
@@ -209,6 +248,9 @@ def resolve_user(claims: Claims, *, request=None) -> Tuple[Any, bool, TG11Identi
             raise LinkRequired(claims.email)
         if TG11IdentityLink.objects.filter(user=existing).exists():
             raise AuthError("That account is already linked to a different TG11 identity.")
+        if not local_email_is_verified(existing, claims.email):
+            log.info("tg11_auth: not linking, local email is unverified (app=%s sub=%s)", app, claims.subject)
+            raise LocalEmailUnverified(claims.email)
         link = _make_link(existing, claims, MigrationSource.VERIFIED_EMAIL)
         log.info("tg11_auth: linked existing local account by verified email (app=%s sub=%s)", app, claims.subject)
         _run_hook(user=existing, claims=claims, created=False, link=link, request=request)

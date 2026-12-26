@@ -57,14 +57,28 @@ Routes mounted: `login/`, `callback/`, `link/`, `unlink/`, `logout/`.
 
 1. A link row for this `sub` exists → that account. The `sub` is the only
    identifier trusted; email and username change.
-2. No link, a local account has the same email **and** the provider asserts
-   `email_verified` → linked (`verified_email`).
-3. Same email but **not** verified → refused, with "sign in and link from your
-   settings". Accounts are never merged on an unverified address.
+2. No link, a local account has the same email, the provider asserts
+   `email_verified` **and** your application verified the address on that
+   account too → linked (`verified_email`).
+3. Same email but **not** verified on both sides → refused, with "sign in and
+   link from your settings". Accounts are never merged on an unverified address.
 4. Nothing matches → a new local account with an unusable password
    (`oidc_login`), unless `TG11_AUTH_AUTOCREATE = False`.
 
 Suspended or limited TG11 accounts are refused before any of that.
+
+### Telling the client which local addresses are verified
+
+Rule 2 looks, in this order, at:
+
+1. `TG11_AUTH_LOCAL_EMAIL_VERIFIED`, a dotted path to `(user) -> bool`
+2. allauth's `EmailAddress`, when `allauth.account` is installed
+3. `email_verified_at` or `email_verified` on the user model
+
+If none applies (stock `auth.User`, for example) the address counts as
+unverified, so existing accounts are linked from settings and never
+automatically. Upgrading from 0.1.0 needs no migration, but an application
+without any of the three stops auto-linking until it supplies the callable.
 
 ## Application-specific profile data
 
@@ -90,6 +104,7 @@ Exceptions raised in the hook are logged, never fatal to a sign-in.
 | `TG11_APPLICATION` | client id | stable app id stamped on link rows |
 | `TG11_AUTH_AUTOCREATE` | `True` | create a local account for a new `sub` |
 | `TG11_AUTH_AUTOLINK_VERIFIED_EMAIL` | `True` | rule 2 above |
+| `TG11_AUTH_LOCAL_EMAIL_VERIFIED` | `""` | dotted path to `(user) -> bool`; see rule 2. Must return exactly `True` |
 | `TG11_AUTH_REQUIRE_ACTIVE_STATE` | `True` | refuse suspended/limited accounts |
 | `TG11_AUTH_PROFILE_HOOK` | `""` | dotted path |
 | `TG11_AUTH_LOGIN_REDIRECT` | `LOGIN_REDIRECT_URL` | after sign-in |

@@ -168,11 +168,13 @@ fixed and identical in every application. Given a validated set of claims:
 
 1. **A link row for this `sub` exists** → that local account. Done. Email and
    username may have changed at TG11; they are irrelevant here.
-2. **No link row, a local account has the same email (case-insensitive), and the
-   provider asserts `email_verified: true`** → link them, stamped
-   `migration_source = verified_email`. The provider proving control of the
-   address is what makes this safe.
-3. **Same email but `email_verified` is false** → **refuse**. The user is told
+2. **No link row, a local account has the same email (case-insensitive), the
+   provider asserts `email_verified: true`, and the application verified that
+   address on the local account too** → link them, stamped
+   `migration_source = verified_email`. Both sides proving control of the
+   address is what makes this safe. An application that keeps no record of
+   verification counts as "not verified".
+3. **Same email but either side has not verified it** → **refuse**. The user is told
    to sign in locally the usual way and link TG11 from their account settings.
    Accounts are *never* merged on an unverified address: otherwise anyone who
    registers that address at the IdP walks into the local account.

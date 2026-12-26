@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
 from tg11_auth import services
 from tg11_auth.client import Claims
@@ -69,7 +70,8 @@ def test_long_username_is_trimmed_to_the_field():
 
 
 def test_existing_account_links_on_verified_email_without_touching_it():
-    existing = User.objects.create_user(email="member@example.test", username="member")
+    existing = User.objects.create_user(email="member@example.test", username="member",
+                                        email_verified_at=timezone.now())
     existing.set_password("pw"); existing.save()
     user, created, link = services.resolve_user(
         Claims(subject="sub-5", email="MEMBER@example.test", email_verified=True))
@@ -77,6 +79,19 @@ def test_existing_account_links_on_verified_email_without_touching_it():
     assert link.migration_source == MigrationSource.VERIFIED_EMAIL
     existing.refresh_from_db()
     assert existing.has_usable_password() and existing.username == "member"
+
+
+def test_unverified_local_account_is_never_linked():
+    User.objects.create_user(email="member@example.test", username="member", password="pw")
+    claims = Claims(subject="sub-7", email="member@example.test", email_verified=True)
+    with pytest.raises(services.LocalEmailUnverified):
+        services.resolve_user(claims)
+    assert not TG11IdentityLink.objects.exists()
+
+    # signing in locally and linking explicitly is still the way through
+    user = User.objects.get()
+    services.link_to_current_user(user, claims)
+    assert services.resolve_user(claims)[0] == user
 
 
 def test_unverified_email_never_merges():
