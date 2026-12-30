@@ -67,7 +67,8 @@ class Claims:
         """For step-up: was this sign-in recent enough to act on?"""
         import time as _time
 
-        return bool(self.auth_time) and (_time.time() - self.auth_time) <= seconds
+        # a time in the future is wrong, not fresh
+        return bool(self.auth_time) and -CLOCK_SKEW <= (_time.time() - self.auth_time) <= seconds
 
     @property
     def is_active_account(self) -> bool:

@@ -36,7 +36,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from . import conf
-from .client import Claims
+from .client import CLOCK_SKEW, Claims
 from .models import MigrationSource, MigrationStatus, TG11IdentityLink
 
 log = logging.getLogger("tg11_auth")
@@ -78,6 +78,13 @@ class AccountDisabled(AuthError):
     pass
 
 
+class StaleSignIn(AuthError):
+    """TG11_AUTH_MAX_AGE is set and the person signed in longer ago than that."""
+
+    def __init__(self):
+        super().__init__("This application needs a fresh sign-in. Please sign in to TG11 again.")
+
+
 class SecondFactorRequired(AuthError):
     """TG11 signed them in with a password only, and this application wants a
     second factor. The view sends them back through TG11 asking for one."""
@@ -87,6 +94,16 @@ class SecondFactorRequired(AuthError):
             "This application requires two-factor authentication. Turn it on for your TG11 account, "
             "then sign in again."
         )
+
+
+def _check_strength(claims: Claims) -> None:
+    """What was asked of TG11 travels in the browser's address bar, where it can
+    be removed. So the answer is checked, never the request."""
+    if conf.require_mfa() and not claims.used_second_factor:
+        raise SecondFactorRequired()
+    limit = conf.max_age()
+    if limit is not None and not claims.authenticated_within(limit + CLOCK_SKEW):
+        raise StaleSignIn()
 
 
 def _user_by_email(email: str):
@@ -224,8 +241,7 @@ def resolve_user(claims: Claims, *, request=None) -> Tuple[Any, bool, TG11Identi
     """(user, created, link) for a completed OIDC login.  Raises AuthError."""
     if conf.require_active_state() and not claims.is_active_account:
         raise AccountDisabled(f"That TG11 account is {claims.account_state}; sign in at the TG11 account page to resolve it.")
-    if conf.require_mfa() and not claims.used_second_factor:
-        raise SecondFactorRequired()
+    _check_strength(claims)
 
     app = conf.application()
     link = TG11IdentityLink.objects.select_related("user").filter(subject=claims.subject, application=app).first()
@@ -272,6 +288,7 @@ def link_to_current_user(user, claims: Claims, *, request=None) -> TG11IdentityL
     they are here, so no email matching is needed."""
     if conf.require_active_state() and not claims.is_active_account:
         raise AccountDisabled(f"That TG11 account is {claims.account_state}.")
+    _check_strength(claims)
     app = conf.application()
     clash = TG11IdentityLink.objects.filter(subject=claims.subject, application=app).exclude(user=user).first()
     if clash is not None:
