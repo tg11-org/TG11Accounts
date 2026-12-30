@@ -62,7 +62,7 @@
 <div class="panel"><h2>Authorised applications</h2>
 <table><tr><th>Application</th><th>Access</th><th>Since</th><th></th></tr>
 {% for c in consents %}<tr><td>{{ clients[c.client_id].name if c.client_id in clients else c.client_id }}</td><td class="small">{{ c.scope }}</td><td class="small">{{ c.granted_at.strftime('%Y-%m-%d') }}</td><td><form method="post" action="/account/consents/{{ c.client_id }}/revoke"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="danger small">Revoke</button></form></td></tr>
-{% else %}<tr><td colspan="4" class="muted">Only first-party TG11 apps have access (they don't need consent).</td></tr>{% endfor %}</table></div>
+{% else %}<tr><td colspan="4" class="muted">Nothing approved yet. TG11's own apps can sign you in without asking, but need your approval before they can charge you.</td></tr>{% endfor %}</table></div>
 
 <div class="panel"><h2>Sessions</h2>
 <table><tr><th>Started</th><th>Last seen</th><th>IP</th><th>Agent</th><th></th></tr>

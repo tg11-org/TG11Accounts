@@ -417,13 +417,9 @@ def _consented(db: Session, user: User, client: OAuthClient, scope: str) -> bool
     """May this application use `scope` for this person?
 
     The registration has to list the scope either way: `trusted` skips the
-    consent screen, it does not turn a first-party app into every other one."""
-    if scope not in client.allowed_scopes.split():
-        return False
-    if client.trusted:
-        return True
-    c = db.scalar(select(Consent).where(Consent.user_id == user.id, Consent.client_id == client.client_id, Consent.revoked_at.is_(None)))
-    return c is not None and scope in c.scope.split()
+    consent screen, it does not turn a first-party app into every other one.
+    Payments need the person's own approval even for a trusted app."""
+    return scope in client.allowed_scopes.split() and oidc.has_consent(db, user, client, [scope])
 
 
 @router.post("/api/v1/links")
@@ -560,5 +556,7 @@ def api_hold_release(request: Request, hold_id: str, db: Session = Depends(get_d
 @router.get("/api/v1/payments/methods")
 def api_methods(request: Request, db: Session = Depends(get_db)):
     """User-token endpoint: list the user's methods (labels only) for app UIs."""
-    user, _tok, _client = _bearer_user(request, db, "tg11.payments")
+    user, _tok, client = _bearer_user(request, db, "tg11.payments")
+    if client is None or not _consented(db, user, client, "tg11.payments"):
+        raise oidc.OAuthError("access_denied", "user has not granted tg11.payments to this application", 403)
     return JSONResponse({"methods": [{"id": m.id, "provider": m.provider, "kind": m.kind, "label": m.label, "is_default": m.is_default, "status": m.status} for m in payments.list_methods(db, user)]})

@@ -133,20 +133,33 @@ def parse_scope(client: OAuthClient, scope: str) -> List[str]:
 
 # --- consent ------------------------------------------------------------------
 
+#: `trusted` skips the consent page for everything except these: whoever runs the
+#: application, only the person can let it charge them
+PERSONAL_APPROVAL_SCOPES = frozenset({"tg11.payments"})
+
+
+def scopes_to_approve(client: OAuthClient, scopes: List[str]) -> List[str]:
+    """The part of `scopes` this person has to approve for this application."""
+    return [s for s in scopes if s in PERSONAL_APPROVAL_SCOPES] if client.trusted else list(scopes)
+
+
 def has_consent(db: Session, user: User, client: OAuthClient, scopes: List[str]) -> bool:
-    if client.trusted:
-        return True
+    needed = set(scopes_to_approve(client, scopes))
+    if not needed:
+        return client.trusted
     c = db.scalar(select(Consent).where(Consent.user_id == user.id, Consent.client_id == client.client_id, Consent.revoked_at.is_(None)))
-    return c is not None and set(scopes) <= set(c.scope.split())
+    return c is not None and needed <= set(c.scope.split())
 
 
 def grant_consent(db: Session, user: User, client: OAuthClient, scopes: List[str]) -> None:
     c = db.scalar(select(Consent).where(Consent.user_id == user.id, Consent.client_id == client.client_id))
     if c is None:
         db.add(Consent(user_id=user.id, client_id=client.client_id, scope=" ".join(scopes)))
+    elif c.revoked_at is not None:
+        # a new approval covers what was on the page, not what was withdrawn before it
+        c.scope, c.granted_at, c.revoked_at = " ".join(scopes), utcnow(), None
     else:
         c.scope = " ".join(sorted(set(c.scope.split()) | set(scopes)))
-        c.revoked_at = None
     db.flush()
 
 

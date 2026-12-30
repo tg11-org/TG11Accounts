@@ -334,6 +334,26 @@ One application per session, each ending deployed, verified and documented.
 [ ] rollback tested or written down precisely
 ```
 
+## Charging people
+
+Placing a hold needs `tg11.payments` in the client's registration **and** the
+person's own approval, given once per application. `--trusted` does not skip it.
+
+* Send the person to `/oauth/authorize` with `tg11.payments` in `scope`. If they
+  have not approved it yet, TG11 asks them; afterwards it goes straight through.
+* A trusted application gets its sign-in back either way. If the person chose
+  "Not now", the `scope` in the token response comes back without
+  `tg11.payments`. Any other application gets `access_denied`.
+* Ask when the person is about to pay, not at every sign-in: someone who chose
+  "Not now" is asked again each time the scope is requested.
+* With `prompt=none`, a missing approval answers `consent_required`.
+* Until it is approved, or after the person revokes it, `POST
+  /api/v1/payments/holds` answers `403 access_denied`. Treat that as "send them
+  to approve", not as a failed card. Holds placed before a revocation can still
+  be captured or released.
+
+Allowances and credits (below) are not card charges and do not need this step.
+
 ## Entitlements, allowances and credits
 
 TG11 Accounts is the one place that knows what a person is entitled to across
