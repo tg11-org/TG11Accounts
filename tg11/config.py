@@ -92,6 +92,11 @@ class Settings(BaseSettings):
     def allowed_hosts(self) -> List[str]:
         return [h.strip() for h in self.TG11_ALLOWED_HOSTS.split(",") if h.strip()]
 
+    def check(self) -> None:
+        """Refuse to run in production with a signing secret everybody knows."""
+        if not self.is_dev and self.TG11_SECRET_KEY.strip() in ("", "change-me", "dev-insecure"):
+            raise RuntimeError("TG11_SECRET_KEY is unset or still the example value; set a random one (32+ characters) in .env")
+
     @property
     def is_dev(self) -> bool:
         return self.TG11_ENV in ("development", "test")

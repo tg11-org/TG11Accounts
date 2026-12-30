@@ -11,6 +11,7 @@ import secrets
 from typing import Optional
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
@@ -19,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import __version__, accounts, mfa, oidc
+from . import __version__, accounts, mfa, oidc, ratelimit
 from .config import settings
 from .models import ApplicationIdentityLink, Base, Consent, OAuthClient, Token, User, UserSession, engine, ensure_schema, get_db, utcnow
 
@@ -116,7 +117,7 @@ def current_user_optional(request: Request, db: Session = Depends(get_db), sess:
     if sess is None:
         return None
     u = db.get(User, sess.user_id)
-    if u is None or not u.is_active:
+    if u is None or not u.can_sign_in:
         return None
     request.state.user = u
     return u
@@ -175,6 +176,7 @@ def _startup():
     import time as _t
     from .models import SessionLocal
 
+    settings.check()
     for attempt in range(10):  # tolerate concurrent workers initialising the sqlite file
         try:
             ensure_schema()  # create_all + add new columns (small-service migrations)
@@ -205,6 +207,16 @@ async def _headers(request, call_next):
 @app.exception_handler(LoginRequired)
 async def _login_required(request: Request, exc: LoginRequired):
     return _redirect(f"/login?next={quote(exc.next_url)}")
+
+
+@app.exception_handler(accounts.TooMany)
+def _too_many(request: Request, exc: accounts.TooMany):
+    request.state.session = request.state.user = None  # their database session is already closed
+    return render(request, "error.html", {"title": "Too many attempts", "detail": "Please wait a few minutes and try again."}, 429)
+
+
+def _address(request: Request) -> str:
+    return request.client.host if request.client else ""
 
 
 @app.exception_handler(oidc.OAuthError)
@@ -240,6 +252,10 @@ def _authz_redirect(redirect_uri: str, params: dict, state: Optional[str]) -> Re
 
 @app.get("/oauth/authorize")
 def authorize(request: Request, response_type: str = "", client_id: str = "", redirect_uri: str = "", scope: str = "openid", state: Optional[str] = None, nonce: str = "", code_challenge: str = "", code_challenge_method: str = "", prompt: str = "", max_age: Optional[int] = None, acr_values: str = "", db: Session = Depends(get_db), user: Optional[User] = Depends(current_user_optional)):
+    names = [k for k, _v in request.query_params.multi_items()]
+    if len(names) != len(set(names)):
+        # which copy counts is ambiguous, and the consent page must not show one while the other is granted
+        return render(request, "error.html", {"title": "Invalid request", "detail": "The application repeated a parameter in its sign-in request."}, 400)
     client = oidc.get_client(db, client_id)
     if client is None:
         return render(request, "error.html", {"title": "Unknown client", "detail": "The application that sent you here is not registered with TG11 Accounts."}, 400)
@@ -291,9 +307,10 @@ def authorize(request: Request, response_type: str = "", client_id: str = "", re
 
 @app.post("/oauth/authorize", dependencies=[Depends(csrf_protect)])
 def authorize_consent(request: Request, decision: str = Form(...), query: str = Form(...), db: Session = Depends(get_db), user: User = Depends(current_user)):
-    from urllib.parse import parse_qs
-
-    q = {k: v[0] for k, v in parse_qs(query).items()}
+    items = parse_qsl(query, keep_blank_values=True)
+    q = dict(items)
+    if len(q) != len(items):
+        raise HTTPException(400, "repeated parameter")
     client = oidc.get_client(db, q.get("client_id", ""))
     if client is None:
         raise HTTPException(400, "unknown client")
@@ -323,7 +340,8 @@ def _client_credentials(request: Request, form) -> tuple:
 async def token(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
     cid, secret = _client_credentials(request, form)
-    client = oidc.authenticate_client(db, cid, secret)
+    # the secret check is slow on purpose; on the event loop it would stop every other request
+    client = await run_in_threadpool(oidc.authenticate_client, db, cid, secret)
     grant = form.get("grant_type")
     if grant == "authorization_code":
         code_row = oidc.redeem_code(db, client, form.get("code", ""), form.get("redirect_uri", ""), form.get("code_verifier"))
@@ -351,7 +369,7 @@ def userinfo(request: Request, db: Session = Depends(get_db)):
 async def revoke(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
     cid, secret = _client_credentials(request, form)
-    client = oidc.authenticate_client(db, cid, secret)
+    client = await run_in_threadpool(oidc.authenticate_client, db, cid, secret)
     oidc.revoke_token(db, client, form.get("token", ""))
     return Response(status_code=200)
 
@@ -392,7 +410,7 @@ def login_page(request: Request, next: str = "/account", reauth: bool = False, u
 def login_submit(request: Request, identifier: str = Form(...), password: str = Form(...), next: str = Form("/account"), db: Session = Depends(get_db)):
     # A fresh sign-in always replaces the current session, so `prompt=login`
     # and `max_age` really do re-authenticate rather than reuse what is there.
-    user = accounts.authenticate(db, identifier, password)
+    user = accounts.limited_authenticate(db, identifier, password, _address(request))
     if user is None:
         return render(request, "login.html", {"next": _safe_next(next), "error": "Invalid email/username or password.", "identifier": identifier}, 401)
     if settings.TG11_REQUIRE_EMAIL_VERIFICATION and not user.email_verified:
@@ -420,7 +438,7 @@ def _pending_user(request: Request, db: Session) -> Optional[User]:
     except BadSignature:
         return None
     u = db.get(User, uid)
-    return u if (u is not None and u.is_active) else None
+    return u if (u is not None and u.can_sign_in) else None
 
 
 @app.get("/login/mfa")
@@ -468,9 +486,12 @@ def register_submit(request: Request, email: str = Form(...), username: str = Fo
     if password != password2:
         return render(request, "register.html", {**ctx, "error": "Passwords do not match."}, 400)
     try:
+        if not ratelimit.take([(ratelimit.REGISTER, _address(request))]):
+            raise accounts.TooMany
         user = accounts.create_user(db, email=email, username=username, password=password, display_name=display_name)
     except accounts.AccountError as exc:
         return render(request, "register.html", {**ctx, "error": str(exc)}, 400)
+    ratelimit.take([(ratelimit.ACCOUNT_MAIL, user.id)])
     accounts.send_verification(db, user)
     if settings.TG11_REQUIRE_EMAIL_VERIFICATION:
         return render(request, "login.html", {"next": _safe_next(next), "notice": "Account created. Verify your email, then sign in."})
@@ -480,11 +501,40 @@ def register_submit(request: Request, email: str = Form(...), username: str = Fo
     return resp
 
 
+def owner_confirms(request: Request, db: Session, signed_in: Optional[User], owner: User, address: str, password: Optional[str]) -> Optional[Response]:
+    """A mailed link proves that somebody can read the mailbox, not that the
+    account is theirs: anyone can register with your address, and mail scanners
+    open every link. So the account has to agree as well, by being signed in or
+    by its password. Returns the page to show, or None once confirmed."""
+    if signed_in is not None and signed_in.id == owner.id:
+        return None
+    error = None
+    if password is not None:
+        if accounts.confirm_password(owner, password):
+            return None
+        error = "That password is not right."
+    return render(request, "confirm_email.html", {"owner": owner, "address": address, "error": error}, 403 if error else 200)
+
+
 @app.get("/verify/{token}")
-def verify_email(token: str, db: Session = Depends(get_db)):
-    user = accounts.consume_action(db, "verify_email", token)
-    if user is None:
+def verify_page(request: Request, token: str, db: Session = Depends(get_db), user: Optional[User] = Depends(current_user_optional)):
+    return _verify_email(request, token, None, db, user)
+
+
+@app.post("/verify/{token}", dependencies=[Depends(csrf_protect)])
+def verify_submit(request: Request, token: str, password: str = Form(""), db: Session = Depends(get_db), user: Optional[User] = Depends(current_user_optional)):
+    return _verify_email(request, token, password, db, user)
+
+
+def _verify_email(request: Request, token: str, password: Optional[str], db: Session, signed_in: Optional[User]):
+    row = accounts.peek_action(db, "verify_email", token)
+    owner = db.get(User, row.user_id) if row is not None else None
+    if owner is None:
         return _redirect("/login?err=Verification+link+invalid+or+expired")
+    page = owner_confirms(request, db, signed_in, owner, owner.email, password)
+    if page is not None:
+        return page
+    user = accounts.consume_action(db, "verify_email", token)
     user.email_verified_at = utcnow()
     if user.state == "pending_verification":
         user.state = "active"
@@ -492,20 +542,21 @@ def verify_email(token: str, db: Session = Depends(get_db)):
 
 
 @app.get("/password/forgot")
-def forgot(request: Request):
+def forgot(request: Request, _user: Optional[User] = Depends(current_user_optional)):
     return render(request, "forgot.html")
 
 
 @app.post("/password/forgot", dependencies=[Depends(csrf_protect)])
 def forgot_submit(request: Request, email: str = Form(...), db: Session = Depends(get_db)):
     user = accounts.by_email(db, email)
-    if user is not None and user.is_active:
+    # the answer is the same whether or not a mail goes out
+    if user is not None and user.can_sign_in and ratelimit.take([(ratelimit.RESET_MAIL, user.id)]):
         accounts.send_reset(db, user)
     return render(request, "forgot.html", {"sent": True})
 
 
 @app.get("/password/reset/{token}")
-def reset(request: Request, token: str):
+def reset(request: Request, token: str, _user: Optional[User] = Depends(current_user_optional)):
     return render(request, "reset.html", {"token": token})
 
 
@@ -513,16 +564,18 @@ def reset(request: Request, token: str):
 def reset_submit(request: Request, token: str, password: str = Form(...), password2: str = Form(...), db: Session = Depends(get_db)):
     if password != password2:
         return render(request, "reset.html", {"token": token, "error": "Passwords do not match."}, 400)
+    try:
+        accounts.validate_password(password)  # first: a typo must not use up the link
+    except accounts.AccountError as exc:
+        return render(request, "reset.html", {"token": token, "error": str(exc)}, 400)
     user = accounts.consume_action(db, "reset_password", token)
     if user is None:
         return render(request, "reset.html", {"token": token, "error": "This link is invalid or has expired."}, 400)
-    try:
-        accounts.validate_password(password)
-    except accounts.AccountError as exc:
-        return render(request, "reset.html", {"token": token, "error": str(exc)}, 400)
     from .passwords import hash_password
 
     user.password_hash = hash_password(password)
+    user.pending_email = ""
+    accounts.void_actions(db, user, "change_email", "reset_password")
     for s in db.scalars(select(UserSession).where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))):
         s.revoked_at = utcnow()
         oidc.revoke_session_tokens(db, s.id)
@@ -541,9 +594,9 @@ def account(request: Request, db: Session = Depends(get_db), user: User = Depend
 
 @app.post("/account/password", dependencies=[Depends(csrf_protect)])
 def account_password(request: Request, current_password: str = Form(""), new_password: str = Form(...), new_password2: str = Form(...), db: Session = Depends(get_db), user: User = Depends(current_user)):
-    from .passwords import hash_password, verify_password
+    from .passwords import hash_password
 
-    if user.password_hash and not verify_password(current_password, user.password_hash):
+    if user.password_hash and not accounts.confirm_password(user, current_password):
         return _redirect("/account?err=Current+password+incorrect")
     if new_password != new_password2:
         return _redirect("/account?err=Passwords+do+not+match")
@@ -552,6 +605,8 @@ def account_password(request: Request, current_password: str = Form(""), new_pas
     except accounts.AccountError as exc:
         return _redirect(f"/account?err={exc}")
     user.password_hash = hash_password(new_password)
+    user.pending_email = ""
+    accounts.void_actions(db, user, "change_email", "reset_password")
     sid = read_sid(request)
     for s in db.scalars(select(UserSession).where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))):
         if s.id != sid:
@@ -641,7 +696,7 @@ def security_confirm(request: Request, code: str = Form(""), db: Session = Depen
 @app.post("/account/security/recovery", dependencies=[Depends(csrf_protect)])
 def security_recovery(request: Request, password: str = Form(""), db: Session = Depends(get_db), user: User = Depends(current_user)):
     """New recovery codes replace the old ones, so the password is required."""
-    if accounts.authenticate(db, user.email, password) is None:
+    if not accounts.confirm_password(user, password):
         return render(request, "security.html", {"device": mfa.device_for(db, user), "codes_left": mfa.recovery_codes_left(db, user),
                                                  "error": "That password is not right."}, 403)
     codes = mfa.regenerate_recovery_codes(db, user)
@@ -653,7 +708,7 @@ def security_recovery(request: Request, password: str = Form(""), db: Session = 
 def security_disable(request: Request, password: str = Form(""), code: str = Form(""), db: Session = Depends(get_db), user: User = Depends(current_user)):
     """Turning a factor off needs the password *and* a current code - a borrowed
     session must not be enough to strip someone's second factor."""
-    if accounts.authenticate(db, user.email, password) is None:
+    if not accounts.confirm_password(user, password):
         return render(request, "security.html", {"device": mfa.device_for(db, user), "codes_left": mfa.recovery_codes_left(db, user),
                                                  "error": "That password is not right."}, 403)
     if mfa.has_mfa(db, user):
@@ -666,6 +721,8 @@ def security_disable(request: Request, password: str = Form(""), code: str = For
     sess = getattr(request.state, "session", None)
     if sess is not None:
         sess.amr = "pwd"
+    for s in db.scalars(select(UserSession).where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))):
+        s.amr = "pwd"  # nor may the other sessions keep claiming a second factor
     return render(request, "security.html", {"device": None, "notice": "Two-factor authentication is off."})
 
 

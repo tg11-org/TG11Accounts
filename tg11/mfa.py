@@ -24,13 +24,14 @@ from __future__ import annotations
 import base64
 import logging
 import secrets
+import threading
 import time
 from typing import List, Optional, Tuple
 from urllib.parse import quote
 
 import pyotp
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session, object_session
 
 from .config import settings
 from .crypto import get_cipher
@@ -47,6 +48,7 @@ MAX_ATTEMPTS = 5           # per user, per window
 ATTEMPT_WINDOW = 300       # seconds
 
 _attempts: dict[str, list[float]] = {}
+_attempts_lock = threading.Lock()
 
 
 class MFAError(Exception):
@@ -78,8 +80,13 @@ def clear_attempts(user_id: str) -> None:
 
 
 def _check_rate(user: User) -> None:
-    if attempts_left(user.id) <= 0:
-        raise MFAError("Too many incorrect codes. Wait a few minutes and try again.")
+    """Count this attempt, then allow it. In that order and under a lock, or a
+    burst of parallel guesses all get in before the first one is recorded.
+    A correct code clears the count."""
+    with _attempts_lock:
+        if attempts_left(user.id) <= 0:
+            raise MFAError("Too many incorrect codes. Wait a few minutes and try again.")
+        _record_attempt(user.id)
 
 
 # --- devices ------------------------------------------------------------------
@@ -139,6 +146,20 @@ def qr_svg(uri: str) -> str:
     return buf.getvalue().decode()
 
 
+def _spend_step(device: TOTPDevice, step: int) -> bool:
+    """Record the step only if nothing newer was accepted meanwhile; the
+    database decides, so two simultaneous sign-ins cannot share a code."""
+    db = object_session(device)
+    if db is not None:
+        db.flush()
+        won = db.execute(update(TOTPDevice).where(TOTPDevice.id == device.id, TOTPDevice.last_used_step < step)
+                         .values(last_used_step=step).execution_options(synchronize_session=False)).rowcount
+        if won != 1:
+            return False
+    device.last_used_step = step
+    return True
+
+
 def _verify_totp(device: TOTPDevice, code: str) -> bool:
     code = (code or "").strip().replace(" ", "")
     if not code.isdigit() or len(code) != DIGITS:
@@ -150,8 +171,7 @@ def _verify_totp(device: TOTPDevice, code: str) -> bool:
         if secrets.compare_digest(totp.at(step * PERIOD), code):
             if device.last_used_step and step <= device.last_used_step:
                 return False  # already used: no replay inside the window
-            device.last_used_step = step
-            return True
+            return _spend_step(device, step)
     return False
 
 
@@ -164,7 +184,6 @@ def confirm(db: Session, user: User, code: str) -> List[str]:
         raise MFAError("Two-factor authentication is already enabled.")
     _check_rate(user)
     if not _verify_totp(device, code):
-        _record_attempt(user.id)
         raise MFAError("That code did not match. Check your device's clock and try the current code.")
     clear_attempts(user.id)
     device.confirmed_at = utcnow()
@@ -189,7 +208,6 @@ def verify(db: Session, user: User, code: str) -> str:
         clear_attempts(user.id)
         log.info("tg11.mfa: recovery code used (user=%s)", user.id)
         return "recovery"
-    _record_attempt(user.id)
     raise MFAError("That code was not accepted.")
 
 
@@ -241,5 +259,6 @@ def consume_recovery_code(db: Session, user: User, code: str) -> bool:
     ))
     if row is None:
         return False
-    row.used_at = utcnow()
-    return True
+    won = db.execute(update(RecoveryCode).where(RecoveryCode.id == row.id, RecoveryCode.used_at.is_(None))
+                     .values(used_at=utcnow()).execution_options(synchronize_session=False)).rowcount
+    return won == 1

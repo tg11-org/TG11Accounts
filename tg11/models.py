@@ -68,6 +68,11 @@ class User(Base):
         return f"{_s.issuer}/media/{self.header_path}" if self.header_path else ""
 
     @property
+    def can_sign_in(self) -> bool:
+        """`is_active` is the switch; a suspended account is out as well."""
+        return bool(self.is_active) and self.state != "suspended"
+
+    @property
     def email_verified(self) -> bool:
         return self.email_verified_at is not None
 
