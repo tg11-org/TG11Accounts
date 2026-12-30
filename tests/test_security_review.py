@@ -28,7 +28,7 @@ from joserfc import jwt as _jwt  # noqa: E402
 from joserfc.jwk import KeySet  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
-from tg11 import accounts, mfa, oidc, payments, sms  # noqa: E402
+from tg11 import accounts, mfa, oidc, payments, ratelimit, sms  # noqa: E402
 from tg11.cli import main as cli  # noqa: E402
 from tg11.config import settings  # noqa: E402
 from tg11.models import ActionToken, Base, Consent, PaymentHold, PaymentMethod, SessionLocal, Token, User, UserSession, engine, ensure_schema, utcnow  # noqa: E402
@@ -313,6 +313,16 @@ def test_text_messages_are_limited(client, monkeypatch):
     for i in range(12):
         client.post("/account/phone", data={"phone": f"+1555123456{i % 10}", "csrf_token": csrf})
     assert len(sent) <= 5
+
+
+def test_refused_text_messages_do_not_use_up_the_shared_budget(client, monkeypatch):
+    monkeypatch.setattr(type(settings), "sms_configured", property(lambda self: True))
+    monkeypatch.setattr(sms, "send_sms", lambda to, body: True)
+    _register(client)
+    csrf = _page_csrf(client, "/account")
+    for _ in range(12):
+        client.post("/account/phone", data={"phone": "+15551234567", "csrf_token": csrf})
+    assert len(ratelimit.SMS_TOTAL._hits[""]) == ratelimit.SMS_NUMBER.attempts
 
 
 # --- 5. recovering an account really recovers it ----------------------------------------

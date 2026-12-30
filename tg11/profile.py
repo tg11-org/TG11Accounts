@@ -195,9 +195,10 @@ def phone_set(phone: str = Form(...), db: Session = Depends(get_db), user: User 
         number = sms.normalize_phone(phone)
     except ValueError as exc:
         return redirect(f"/account?err={exc}")
-    if settings.sms_configured and not ratelimit.take([(ratelimit.SMS_TOTAL, "")]):
-        raise accounts.TooMany
-    if not ratelimit.take([(ratelimit.SMS_USER, user.id), (ratelimit.SMS_NUMBER, number)]):
+    limits = [(ratelimit.SMS_USER, user.id), (ratelimit.SMS_NUMBER, number)]
+    if settings.sms_configured:
+        limits.append((ratelimit.SMS_TOTAL, ""))
+    if not ratelimit.take(limits):  # all together: a refused request must not use up everybody's daily budget
         raise accounts.TooMany
     from datetime import timedelta
 
