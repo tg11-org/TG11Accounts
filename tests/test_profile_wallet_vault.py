@@ -106,6 +106,9 @@ def test_vault_and_api(client, capsys):
     assert "sk-proj-••••••••1234" in page and "vaultkey" not in page
     assert "Link my account" in client.get("/account").text
     # get a user token with tg11.ai via the code flow
+    # (trusted, so only payments needs approving, once)
+    query = "response_type=code&client_id=flowboard&redirect_uri=https://fb.test/cb&scope=openid tg11.payments"
+    client.post("/oauth/authorize", data={"decision": "allow", "query": query, "csrf_token": csrf}, follow_redirects=False)
     r = client.get("/oauth/authorize", params={"response_type": "code", "client_id": "flowboard", "redirect_uri": "https://fb.test/cb", "scope": "openid profile tg11.ai tg11.payments"}, follow_redirects=False)
     code = re.search(r"code=([^&]+)", r.headers["location"]).group(1)
     tok = client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code, "redirect_uri": "https://fb.test/cb"}, auth=("flowboard", secret)).json()

@@ -7,7 +7,7 @@ in Flowboard's `docs/TG11_SSO.md`.
 * Authorization code flow with PKCE (S256), `client_secret_basic`/`_post` or public clients
 * Discovery, JWKS (RS256, key stored in the db), ID token, userinfo, refresh-token rotation, revocation, RP-initiated logout
 * Users mirror FreeParty's account model (UUID `sub`, unique lower-cased email + username, Django-compatible `pbkdf2_sha256` password hashes, account state)
-* Consent screen for third-party clients; first-party (`--trusted`) clients skip it
+* Consent screen for third-party clients; first-party (`--trusted`) clients skip it, except to charge people (`tg11.payments`)
 * Account page: profile, password, connected applications, sessions
 * `application_identity_links` table for legacy account mapping
 * Identity only — applications keep their own profile/content data keyed on `sub`

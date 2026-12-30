@@ -74,7 +74,7 @@ def _set_reauth_proof(resp: Response, next_url: str, sid: str) -> None:
         )
 
 
-def _completed_reauth(request: Request, sess: Optional[UserSession]) -> bool:
+def _completed_reauth(request: Request, sess: Optional[UserSession], query: Optional[str] = None) -> bool:
     if sess is None or not request.cookies.get(REAUTH_COOKIE):
         return False
     try:
@@ -83,7 +83,7 @@ def _completed_reauth(request: Request, sess: Optional[UserSession]) -> bool:
         return False
     if not isinstance(proof, dict):
         return False
-    fingerprint = _authorize_fingerprint(str(request.url.path) + "?" + str(request.url.query))
+    fingerprint = _authorize_fingerprint(str(request.url.path) + "?" + (str(request.url.query) if query is None else query))
     return bool(
         fingerprint
         and secrets.compare_digest(str(proof.get("sid", "")), str(sess.id))
@@ -297,7 +297,7 @@ def authorize(request: Request, response_type: str = "", client_id: str = "", re
     if not oidc.has_consent(db, user, client, scopes):
         if prompt == "none":
             return _authz_redirect(redirect_uri, {"error": "consent_required"}, state)
-        return render(request, "consent.html", {"client": client, "scopes": scopes, "query": str(request.url.query)})
+        return render(request, "consent.html", {"client": client, "scopes": oidc.scopes_to_approve(client, scopes), "query": str(request.url.query)})
     code = oidc.issue_code(db, user, client, redirect_uri, scopes, nonce, code_challenge, code_challenge_method, sess.id, amr=sess.amr, auth_time=sess.created_at)
     resp = _authz_redirect(redirect_uri, {"code": code}, state)
     if reauthenticated:
@@ -315,10 +315,18 @@ def authorize_consent(request: Request, decision: str = Form(...), query: str = 
     if client is None:
         raise HTTPException(400, "unknown client")
     oidc.validate_redirect_uri(client, q.get("redirect_uri", ""))
+    scopes = oidc.parse_scope(client, q.get("scope", "openid"))
+    if decision == "skip" and client.trusted:
+        # "Not now" refuses the payments permission, not the sign-in
+        here = "/oauth/authorize?" + urlencode({**q, "scope": " ".join(s for s in scopes if s not in oidc.PERSONAL_APPROVAL_SCOPES)})
+        resp = _redirect(here)
+        sess = getattr(request.state, "session", None)
+        if _completed_reauth(request, sess, query):
+            _set_reauth_proof(resp, here, sess.id)  # they just signed in for this request; don't ask twice
+        return resp
     if decision != "allow":
         return _authz_redirect(q["redirect_uri"], {"error": "access_denied"}, q.get("state"))
-    scopes = oidc.parse_scope(client, q.get("scope", "openid"))
-    oidc.grant_consent(db, user, client, scopes)
+    oidc.grant_consent(db, user, client, oidc.scopes_to_approve(client, scopes))
     return _redirect("/oauth/authorize?" + query)
 
 

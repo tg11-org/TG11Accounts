@@ -202,8 +202,131 @@ def test_a_registered_trusted_app_still_works(client, capsys, card):
     secret = _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments tg11.entitlements")
     _register(client)
     sub = _give_card()
+    _approve(client, "shop", "openid tg11.payments")
     assert client.post("/api/v1/payments/holds", json={"sub": sub, "amount": 5000}, auth=("shop", secret)).status_code == 201
     assert client.get(f"/api/v1/entitlements/{sub}", auth=("shop", secret)).status_code == 200
+
+
+# --- payments need the person's own approval, trusted app or not ----------------------
+
+def _hold(c, cid, secret, sub):
+    return c.post("/api/v1/payments/holds", json={"sub": sub, "amount": 5000}, auth=(cid, secret)).status_code
+
+
+def _decide(c, cid, scope, decision, **extra):
+    query = urlencode({"response_type": "code", "client_id": cid, "redirect_uri": CB, "scope": scope, **extra})
+    return c.post("/oauth/authorize", data={"decision": decision, "query": query, "csrf_token": _page_csrf(c, "/account")}, follow_redirects=False)
+
+
+def _approve(c, cid, scope):
+    assert _decide(c, cid, scope, "allow").status_code == 303
+
+
+def test_a_trusted_app_asks_once_before_it_can_charge(client, capsys, card):
+    secret = _add_client(capsys, "shop", "--trusted", scopes="openid profile tg11.payments")
+    _register(client)
+    sub = _give_card()
+    assert _hold(client, "shop", secret, sub) == 403 and card.calls == []
+
+    assert _authorize(client, "shop", "openid profile").status_code == 302       # ordinary sign-in: still no page
+    page = _authorize(client, "shop", "openid profile tg11.payments")
+    assert page.status_code == 200 and "payment holds" in page.text
+    assert "Your username" not in page.text                                      # only asks about payments
+    assert _hold(client, "shop", secret, sub) == 403                             # seeing the page is not approving
+
+    _approve(client, "shop", "openid profile tg11.payments")
+    r = _authorize(client, "shop", "openid profile tg11.payments")
+    assert r.status_code == 302 and "code=" in r.headers["location"]             # remembered
+    assert _hold(client, "shop", secret, sub) == 201
+
+
+def test_approving_one_app_does_not_approve_another(client, capsys, card):
+    _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
+    other_secret = _add_client(capsys, "blog", "--trusted", scopes="openid tg11.payments")
+    _register(client)
+    sub = _give_card()
+    _approve(client, "shop", "openid tg11.payments")
+    assert _hold(client, "blog", other_secret, sub) == 403 and card.calls == []
+
+
+def test_not_now_signs_in_without_payments(client, capsys, card):
+    secret = _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
+    _register(client)
+    sub = _give_card()
+    r = _decide(client, "shop", "openid tg11.payments", "skip", state="s1", nonce="n1")
+    r = client.get(r.headers["location"], follow_redirects=False)
+    assert r.status_code == 302 and "state=s1" in r.headers["location"]
+    tokens = _exchange(client, "shop", secret, _code(r)).json()
+    assert tokens["scope"] == "openid"
+    assert _hold(client, "shop", secret, sub) == 403 and card.calls == []
+
+
+def test_not_now_does_not_ask_for_the_password_again(client, capsys):
+    _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
+    _register(client)
+    asked = _authorize(client, "shop", "openid tg11.payments", prompt="login")
+    login = asked.headers["location"]
+    nxt = parse_qs(urlparse(login).query)["next"][0]
+    r = client.post("/login", data={"identifier": "alice", "password": PW, "next": nxt, "csrf_token": _page_csrf(client, login)}, follow_redirects=False)
+    page = client.get(r.headers["location"], follow_redirects=False)
+    assert "Not now" in page.text
+    r = _decide(client, "shop", "openid tg11.payments", "skip", prompt="login")
+    r = client.get(r.headers["location"], follow_redirects=False)
+    assert "code=" in r.headers["location"]
+
+
+def test_not_now_is_no_way_around_the_page_for_other_apps(client, capsys):
+    _add_client(capsys, "thirdparty", scopes="openid tg11.payments")
+    _register(client)
+    assert "error=access_denied" in _decide(client, "thirdparty", "openid tg11.payments", "skip").headers["location"]
+
+
+def test_silent_sign_in_reports_the_missing_approval(client, capsys):
+    _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
+    _register(client)
+    assert "error=consent_required" in _authorize(client, "shop", "openid tg11.payments", prompt="none").headers["location"]
+
+
+@pytest.mark.parametrize("path,data", [("/connections/revoke", {"client_id": "shop"}), ("/account/consents/shop/revoke", {})])
+def test_revoking_stops_new_charges(client, capsys, card, path, data):
+    secret = _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
+    _register(client)
+    sub = _give_card()
+    _approve(client, "shop", "openid tg11.payments")
+    assert _hold(client, "shop", secret, sub) == 201
+    client.post(path, data={**data, "csrf_token": _page_csrf(client, "/account")})
+    assert _hold(client, "shop", secret, sub) == 403
+    assert _authorize(client, "shop", "openid tg11.payments").status_code == 200  # asks again
+
+
+def test_a_new_approval_does_not_restore_withdrawn_permissions(client, capsys, card):
+    secret = _add_client(capsys, "thirdparty", scopes="openid tg11.payments")
+    _register(client)
+    sub = _give_card()
+    _approve(client, "thirdparty", "openid tg11.payments")
+    client.post("/connections/revoke", data={"client_id": "thirdparty", "csrf_token": _page_csrf(client, "/account")})
+    _approve(client, "thirdparty", "openid")
+    assert _hold(client, "thirdparty", secret, sub) == 403 and card.calls == []
+
+
+def test_listing_payment_methods_needs_the_approval_too(client, capsys):
+    secret = _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
+    _register(client)
+    _give_card()
+    _approve(client, "shop", "openid tg11.payments")
+    bearer = {"Authorization": "Bearer " + _exchange(client, "shop", secret, _code(_authorize(client, "shop", "openid tg11.payments"))).json()["access_token"]}
+    assert client.get("/api/v1/payments/methods", headers=bearer).status_code == 200
+    with SessionLocal() as db:
+        db.scalar(select(Consent)).revoked_at = utcnow()
+        db.commit()
+    assert client.get("/api/v1/payments/methods", headers=bearer).status_code == 403
+
+
+def test_credits_and_allowances_need_no_new_approval(client, capsys):
+    secret = _add_client(capsys, "shop", "--trusted", scopes="openid tg11.entitlements")
+    _register(client)
+    assert client.get(f"/api/v1/entitlements/{_user().id}", auth=("shop", secret)).status_code == 200
+    assert _authorize(client, "shop", "openid tg11.entitlements").status_code == 302
 
 
 # --- 3. the consent page must describe what is granted --------------------------------
@@ -438,6 +561,7 @@ def test_capture_refuses_a_nonsense_amount(client, capsys, card, amount):
     secret = _add_client(capsys, "shop", "--trusted", scopes="openid tg11.payments")
     _register(client)
     sub = _give_card()
+    _approve(client, "shop", "openid tg11.payments")
     hid = client.post("/api/v1/payments/holds", json={"sub": sub, "amount": 5000}, auth=("shop", secret)).json()["id"]
     quiet = TestClient(app, base_url="http://accounts.test", raise_server_exceptions=False)
     r = quiet.post(f"/api/v1/payments/holds/{hid}/capture", json={"amount": amount}, auth=("shop", secret))

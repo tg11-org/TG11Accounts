@@ -147,7 +147,7 @@ class OAuthClient(Base):
     redirect_uris: Mapped[str] = mapped_column(Text, nullable=False)  # newline separated, exact match
     post_logout_redirect_uris: Mapped[str] = mapped_column(Text, default="", nullable=False)
     allowed_scopes: Mapped[str] = mapped_column(String(255), default="openid profile email", nullable=False)
-    trusted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)  # first-party: skip consent screen
+    trusted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)  # first-party: skip consent screen, except for payments
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     home_url: Mapped[str] = mapped_column(String(300), default="", nullable=False)

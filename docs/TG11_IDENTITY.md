@@ -283,7 +283,8 @@ cd /srv/tg11-accounts
     --trusted
 ```
 
-* `--trusted` marks a first-party application, which skips the consent screen.
+* `--trusted` marks a first-party application, which skips the consent screen
+  for everything except `tg11.payments`: each person approves that themselves.
   Anything that is not ours does not get it.
 * Redirect URIs are matched exactly — register every environment you use
   (production, and a `http://127.0.0.1:8000/...` one for local development),
@@ -368,8 +369,8 @@ backup.
   account the person approves once, vaulted by PayPal) are implemented; the
   rest are registered with their integration notes so the data model, the API
   and the UI are already final. An application places a *hold* through
-  `/api/v1/payments/...` with the `tg11.payments` scope and captures or releases
-  it later; TG11 stores the provider's token ids and a display label, nothing
+  `/api/v1/payments/...` with the `tg11.payments` scope, once the person has
+  approved it, and captures or releases it later; TG11 stores the provider's token ids and a display label, nothing
   else. PayPal additionally requires PayPal to switch Vault on for the merchant
   account before an account can be saved — until they do, the wallet says so
   instead of failing obscurely.
