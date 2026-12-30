@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tg11-auth"
-version = "0.2.0"
+version = "0.2.1"
 description = "TG11 ecosystem OpenID Connect relying party for Django"
 readme = "README.md"
 requires-python = ">=3.10"

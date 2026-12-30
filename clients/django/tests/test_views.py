@@ -515,3 +515,30 @@ def test_step_up_freshness_is_checkable(client, idp, start_login):
     assert Claims(subject="s", auth_time=int(_t.time())).authenticated_within(300)
     assert not Claims(subject="s", auth_time=int(_t.time()) - 3600).authenticated_within(300)
     assert not Claims(subject="s").authenticated_within(300)   # unknown is not fresh
+
+
+# ---- the answer is checked, not just the request ----------------------------
+def test_max_age_is_enforced_on_the_way_back(client, idp, start_login, settings):
+    """`max_age` sits in the address bar; removing it must not get an old
+    sign-in accepted."""
+    settings.TG11_AUTH_MAX_AGE = 300
+    idp.claims["auth_time"] = int(time.time()) - 86400
+    assert _callback(client, start_login()).status_code == 403
+    assert "_auth_user_id" not in client.session
+
+    idp.claims["auth_time"] = int(time.time()) - 60
+    assert _callback(client, start_login()).status_code == 302
+
+
+def test_a_sign_in_from_the_future_is_not_fresh():
+    from tg11_auth.client import Claims
+
+    assert not Claims(subject="s", auth_time=int(time.time()) + 6 * 3600).authenticated_within(300)
+
+
+def test_linking_needs_the_second_factor_too(client, idp, start_login, settings):
+    settings.TG11_AUTH_REQUIRE_MFA = True
+    user = User.objects.create_user("local", "local@example.test", "pw-pw-pw-pw")
+    client.force_login(user)
+    assert _callback(client, start_login("/auth/tg11/link/")).status_code == 409
+    assert not TG11IdentityLink.objects.exists()
