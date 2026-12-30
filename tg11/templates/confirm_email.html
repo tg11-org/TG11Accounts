@@ -1,0 +1,9 @@
+{% extends "base.html" %}{% block title %}Confirm your email · {{ site_name }}{% endblock %}{% block content %}
+<div class="panel"><h1>Confirm this address</h1>
+<p>Someone asked to use <b>{{ address }}</b> for the TG11 account <b>@{{ owner.username }}</b>. If that is you, enter that account's password.</p>
+{% if error %}<div class="flash bad">{{ error }}</div>{% endif %}
+<form method="post" class="stack"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<label>Password for @{{ owner.username }} <input name="password" type="password" required autofocus autocomplete="current-password"></label>
+<button class="primary" type="submit">Confirm address</button></form>
+<p class="muted small">Not your account? Close this page. Nothing changes, and the address stays unconfirmed.</p></div>
+{% endblock %}

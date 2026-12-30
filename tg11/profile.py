@@ -10,13 +10,14 @@ import secrets
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import accounts, entitlements, oidc, payments, sms, vault
+from . import accounts, entitlements, oidc, payments, ratelimit, sms, vault
 from .config import settings
-from .models import ApplicationIdentityLink, Consent, OAuthClient, PaymentHold, Token, User, get_db, utcnow
+from .models import ActionToken, ApplicationIdentityLink, Consent, OAuthClient, PaymentHold, Token, User, get_db, utcnow
 from .tokens import hash_token
 
 router = APIRouter()
@@ -62,6 +63,10 @@ def profile_save(display_name: str = Form(""), username: str = Form(...), bio: s
     return redirect("/account?msg=Profile+saved")
 
 
+#: a 20 KB file can unpack to most of a gigabyte
+MAX_PIXELS = 50_000_000
+
+
 def _store_image(user: User, upload: UploadFile, kind: str) -> str:
     from PIL import Image, ImageOps
 
@@ -69,8 +74,13 @@ def _store_image(user: User, upload: UploadFile, kind: str) -> str:
     if len(raw) > settings.TG11_MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Image too large (max 8 MB)")
     try:
-        img = Image.open(io.BytesIO(raw))
+        # web formats only: Pillow's rarer decoders are where its bugs live
+        img = Image.open(io.BytesIO(raw), formats=("JPEG", "PNG", "WEBP", "GIF"))
+        if img.width * img.height > MAX_PIXELS:
+            raise HTTPException(400, "That image has too many pixels (max 50 megapixels)")
         img.load()
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(400, "That file is not an image")
     img = ImageOps.exif_transpose(img).convert("RGB")
@@ -116,33 +126,48 @@ def image_remove(kind: str, db: Session = Depends(get_db), user: User = Depends(
 
 @router.post("/account/email", dependencies=[Depends(csrf)])
 def email_change_request(new_email: str = Form(...), password: str = Form(""), db: Session = Depends(get_db), user: User = Depends(current_user)):
-    from .passwords import verify_password
-
     new = accounts.norm_email(new_email)
     if not accounts.EMAIL_RE.match(new):
         return redirect("/account?err=Enter+a+valid+email")
-    if user.password_hash and not verify_password(password, user.password_hash):
+    if user.password_hash and not accounts.confirm_password(user, password):
         return redirect("/account?err=Password+incorrect")
     if accounts.by_email(db, new):
         return redirect("/account?err=That+email+is+already+used+by+another+account")
+    if not ratelimit.take([(ratelimit.ACCOUNT_MAIL, user.id)]):
+        raise accounts.TooMany
+    accounts.void_actions(db, user, "change_email")
     user.pending_email = new
     tok = accounts.issue_action(db, user, "change_email", 60 * 24, payload=new)
+    db.commit()  # never hold SQLite's only write lock while talking to a mail server
     accounts.send_mail(new, f"{settings.TG11_SITE_NAME}: confirm your new email", f"Hi {user.username},\n\nConfirm changing your TG11 account email to {new} by opening:\n\n{settings.issuer}/email/confirm/{tok}\n\nValid for 24 hours. If this wasn't you, ignore this message.\n")
     accounts.send_mail(user.email, f"{settings.TG11_SITE_NAME}: email change requested", f"A request was made to change this account's email to {new}. If that wasn't you, sign in and change your password.\n")
     return redirect("/account?msg=Check+the+new+address+for+a+confirmation+link")
 
 
 @router.get("/email/confirm/{token}")
-def email_change_confirm(token: str, db: Session = Depends(get_db)):
-    from .models import ActionToken
+def email_change_page(request: Request, token: str, db: Session = Depends(get_db)):
+    return _email_change_confirm(request, token, None, db)
 
-    row = db.scalar(select(ActionToken).where(ActionToken.token_hash == hash_token(token), ActionToken.action == "change_email"))
-    if row is None or row.used_at is not None or row.expires_at < utcnow():
+
+@router.post("/email/confirm/{token}", dependencies=[Depends(csrf)])
+def email_change_submit(request: Request, token: str, password: str = Form(""), db: Session = Depends(get_db)):
+    return _email_change_confirm(request, token, password, db)
+
+
+def _email_change_confirm(request: Request, token: str, password: Optional[str], db: Session):
+    web = _web()
+    signed_in = web.current_user_optional(request, db, web.get_session(request, db))
+    row = accounts.peek_action(db, "change_email", token)
+    if row is None:
         return redirect("/account?err=Confirmation+link+invalid+or+expired")
     user = db.get(User, row.user_id)
     if user is None or accounts.by_email(db, row.payload):
         return redirect("/account?err=That+email+is+no+longer+available")
+    page = web.owner_confirms(request, db, signed_in, user, row.payload, password)
+    if page is not None:
+        return page
     row.used_at = utcnow()
+    accounts.void_actions(db, user, "reset_password", "verify_email")  # those went to the old address
     user.email, user.pending_email, user.email_verified_at = row.payload, "", utcnow()
     return redirect("/account?msg=Email+updated+and+verified")
 
@@ -150,11 +175,14 @@ def email_change_confirm(token: str, db: Session = Depends(get_db)):
 @router.post("/account/email/cancel", dependencies=[Depends(csrf)])
 def email_change_cancel(db: Session = Depends(get_db), user: User = Depends(current_user)):
     user.pending_email = ""
+    accounts.void_actions(db, user, "change_email")
     return redirect("/account?msg=Email+change+cancelled")
 
 
 @router.post("/account/email/resend-verification", dependencies=[Depends(csrf)])
 def resend_verification(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    if not ratelimit.take([(ratelimit.ACCOUNT_MAIL, user.id)]):
+        raise accounts.TooMany
     accounts.send_verification(db, user)
     return redirect("/account?msg=Verification+email+sent")
 
@@ -167,12 +195,19 @@ def phone_set(phone: str = Form(...), db: Session = Depends(get_db), user: User 
         number = sms.normalize_phone(phone)
     except ValueError as exc:
         return redirect(f"/account?err={exc}")
-    user.phone, user.phone_verified_at = number, None
-    code = f"{secrets.randbelow(10**6):06d}"
-    from .models import ActionToken
+    limits = [(ratelimit.SMS_USER, user.id), (ratelimit.SMS_NUMBER, number)]
+    if settings.sms_configured:
+        limits.append((ratelimit.SMS_TOTAL, ""))
+    if not ratelimit.take(limits):  # all together: a refused request must not use up everybody's daily budget
+        raise accounts.TooMany
     from datetime import timedelta
 
-    db.add(ActionToken(user_id=user.id, action="verify_phone", token_hash=hash_token(f"{number}:{code}"), payload=number, expires_at=utcnow() + timedelta(minutes=10)))
+    accounts.void_actions(db, user, "verify_phone")  # one live code at a time
+    user.phone, user.phone_verified_at = number, None
+    code = f"{secrets.randbelow(10**6):06d}"
+
+    db.add(ActionToken(user_id=user.id, action="verify_phone", token_hash=hash_token(f"{user.id}:{number}:{code}"), payload=number, expires_at=utcnow() + timedelta(minutes=10)))
+    db.commit()
     if sms.send_sms(number, f"Your TG11 verification code is {code}"):
         return redirect("/account?msg=Code+sent+by+SMS")
     return redirect("/account?msg=Number+saved.+SMS+verification+is+not+configured+on+this+server+yet,+so+it+stays+unverified.")
@@ -180,12 +215,14 @@ def phone_set(phone: str = Form(...), db: Session = Depends(get_db), user: User 
 
 @router.post("/account/phone/verify", dependencies=[Depends(csrf)])
 def phone_verify(code: str = Form(...), db: Session = Depends(get_db), user: User = Depends(current_user)):
-    from .models import ActionToken
-
-    row = db.scalar(select(ActionToken).where(ActionToken.token_hash == hash_token(f"{user.phone}:{code.strip()}"), ActionToken.action == "verify_phone", ActionToken.user_id == user.id))
+    guess = [(ratelimit.SMS_GUESS, user.id)]
+    if not ratelimit.take(guess):
+        raise accounts.TooMany
+    row = db.scalar(select(ActionToken).where(ActionToken.token_hash == hash_token(f"{user.id}:{user.phone}:{code.strip()}"), ActionToken.action == "verify_phone", ActionToken.user_id == user.id))
     if row is None or row.used_at is not None or row.expires_at < utcnow():
         return redirect("/account?err=Invalid+or+expired+code")
     row.used_at = utcnow()
+    ratelimit.give_back(guess)
     user.phone_verified_at = utcnow()
     return redirect("/account?msg=Phone+verified")
 
@@ -227,11 +264,11 @@ def wallet_stripe_complete(setup_intent: str = "", redirect_status: str = "", db
 
 
 @router.get("/wallet/paypal/complete")
-def wallet_paypal_complete(approval_token_id: str = "", db: Session = Depends(get_db), user: User = Depends(current_user)):
+def wallet_paypal_complete(approval_token_id: str = "", state: str = "", db: Session = Depends(get_db), user: User = Depends(current_user)):
     if not approval_token_id:
         return redirect("/wallet?err=PayPal+setup+was+not+completed")
     try:
-        m = payments.get_provider("paypal").complete_setup(db, user, {"approval_token_id": approval_token_id})
+        m = payments.get_provider("paypal").complete_setup(db, user, {"approval_token_id": approval_token_id, "state": state})
         if not any(x.is_default for x in payments.list_methods(db, user)):
             payments.set_default(db, user, m)
     except payments.PaymentError as exc:
@@ -369,10 +406,20 @@ def _client_from_basic(request: Request, db: Session) -> OAuthClient:
         cid, _, secret = base64.b64decode(auth[6:]).decode().partition(":")
     except Exception:
         raise oidc.OAuthError("invalid_client", "malformed basic auth", 401)
-    return oidc.authenticate_client(db, cid, secret)
+    client = oidc.authenticate_client(db, cid, secret)
+    if not client.client_secret_hash:
+        # a public client has no secret, so naming it proves nothing about the caller
+        raise oidc.OAuthError("invalid_client", "this API needs a client with a secret", 401)
+    return client
 
 
 def _consented(db: Session, user: User, client: OAuthClient, scope: str) -> bool:
+    """May this application use `scope` for this person?
+
+    The registration has to list the scope either way: `trusted` skips the
+    consent screen, it does not turn a first-party app into every other one."""
+    if scope not in client.allowed_scopes.split():
+        return False
     if client.trusted:
         return True
     c = db.scalar(select(Consent).where(Consent.user_id == user.id, Consent.client_id == client.client_id, Consent.revoked_at.is_(None)))
@@ -382,7 +429,7 @@ def _consented(db: Session, user: User, client: OAuthClient, scope: str) -> bool
 @router.post("/api/v1/links")
 async def api_register_link(request: Request, db: Session = Depends(get_db)):
     """Apps report 'TG11 user <sub> is linked to my local account <legacy_id>'."""
-    client = _client_from_basic(request, db)
+    client = await run_in_threadpool(_client_from_basic, request, db)
     body = await request.json()
     user = db.get(User, str(body.get("sub", "")))
     if user is None:
@@ -430,11 +477,13 @@ def api_entitlements_for(request: Request, sub: str, db: Session = Depends(get_d
 async def api_entitlements_consume(request: Request, db: Session = Depends(get_db)):
     """Spend an allowance (falling back to credits). All or nothing: a request
     that cannot be paid for in full changes nothing."""
-    client = _client_from_basic(request, db)
+    client = await run_in_threadpool(_client_from_basic, request, db)
     body = await request.json()
     user = db.get(User, str(body.get("sub", "")))
     if user is None:
         raise oidc.OAuthError("invalid_request", "unknown sub", 404)
+    if not user.can_sign_in:
+        raise oidc.OAuthError("access_denied", "that account is disabled", 403)
     if not _consented(db, user, client, "tg11.entitlements"):
         raise oidc.OAuthError("access_denied", "user has not granted tg11.entitlements to this application", 403)
     key = str(body.get("key", "")).strip()
@@ -446,18 +495,20 @@ async def api_entitlements_consume(request: Request, db: Session = Depends(get_d
             allow_credits=bool(body.get("allow_credits", True)),
             reason=str(body.get("reason", ""))[:120],
         )
-    except entitlements.EntitlementError as exc:
+    except (entitlements.EntitlementError, TypeError, ValueError) as exc:
         raise oidc.OAuthError("invalid_request", str(exc))
     return JSONResponse(result, status_code=200 if result["allowed"] else 402)
 
 
 @router.post("/api/v1/payments/holds")
 async def api_hold_create(request: Request, db: Session = Depends(get_db)):
-    client = _client_from_basic(request, db)
+    client = await run_in_threadpool(_client_from_basic, request, db)
     body = await request.json()
     user = db.get(User, str(body.get("sub", "")))
     if user is None:
         raise oidc.OAuthError("invalid_request", "unknown sub")
+    if not user.can_sign_in:
+        raise oidc.OAuthError("access_denied", "that account is disabled", 403)
     if not _consented(db, user, client, "tg11.payments"):
         raise oidc.OAuthError("access_denied", "user has not granted tg11.payments to this application", 403)
     method = None
@@ -467,7 +518,7 @@ async def api_hold_create(request: Request, db: Session = Depends(get_db)):
             raise oidc.OAuthError("invalid_request", "unknown method")
     try:
         hold = payments.place_hold(db, user, client.client_id, int(body.get("amount", 0)), str(body.get("currency", "usd")), str(body.get("description", "")), str(body.get("reference", "")), method, int(body.get("ttl_days", 7)))
-    except (payments.PaymentError, ValueError) as exc:
+    except (payments.PaymentError, TypeError, ValueError) as exc:
         raise oidc.OAuthError("invalid_request", str(exc))
     return JSONResponse(payments.hold_dict(hold), status_code=201 if hold.status == "authorized" else 402)
 
@@ -487,11 +538,11 @@ def api_hold_get(request: Request, hold_id: str, db: Session = Depends(get_db)):
 
 @router.post("/api/v1/payments/holds/{hold_id}/capture")
 async def api_hold_capture(request: Request, hold_id: str, db: Session = Depends(get_db)):
-    hold = _client_hold(request, db, hold_id)
+    hold = await run_in_threadpool(_client_hold, request, db, hold_id)
     body = await request.json() if request.headers.get("content-length", "0") not in ("0", "") else {}
     try:
-        payments.capture_hold(db, hold, int(body["amount"]) if body.get("amount") else None)
-    except payments.PaymentError as exc:
+        payments.capture_hold(db, hold, int(body["amount"]) if body.get("amount") is not None else None)
+    except (payments.PaymentError, TypeError, ValueError) as exc:
         raise oidc.OAuthError("invalid_request", str(exc))
     return JSONResponse(payments.hold_dict(hold))
 

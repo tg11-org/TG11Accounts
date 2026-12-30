@@ -14,18 +14,23 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import ratelimit
 from .config import settings
 from .models import ActionToken, User, UserSession, utcnow
 from .passwords import hash_password, needs_rehash, verify_password
 from .tokens import generate_token, hash_token
 
 USERNAME_RE = re.compile(r"^[a-z0-9_.]{3,30}$")
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+EMAIL_RE = re.compile(r"^[^@\s,;<>\"()]+@[^@\s,;<>\"()]+\.[^@\s,;<>\"()]+$")  # one plain address, never a list
 log = logging.getLogger("tg11.accounts")
 
 
 class AccountError(Exception):
     pass
+
+
+class TooMany(Exception):
+    """An attempt limit was reached. The web layer turns this into a 429 page."""
 
 
 def norm_email(e: str) -> str:
@@ -71,8 +76,8 @@ def create_user(db: Session, *, email: str, username: str, password: Optional[st
 def authenticate(db: Session, identifier: str, password: str) -> Optional[User]:
     ident = (identifier or "").strip().lower()
     u = by_email(db, ident) if "@" in ident else by_username(db, ident)
-    if u is None or not u.is_active or not u.password_hash:
-        verify_password(password, hash_password("timing-equaliser"))
+    if u is None or not u.can_sign_in or not u.password_hash:
+        hash_password(password or "timing-equaliser")  # the same work as a real check
         return None
     if not verify_password(password, u.password_hash):
         return None
@@ -80,6 +85,33 @@ def authenticate(db: Session, identifier: str, password: str) -> Optional[User]:
         u.password_hash = hash_password(password)
     u.last_login_at = utcnow()
     return u
+
+
+def confirm_password(user: User, password: str) -> bool:
+    """Re-check the password of a known account, with a limit on guesses."""
+    pairs = [(ratelimit.CONFIRM_PASSWORD, user.id)]
+    if not ratelimit.take(pairs):
+        raise TooMany
+    if not verify_password(password, user.password_hash):
+        return False
+    ratelimit.give_back(pairs)
+    return True
+
+
+def limited_authenticate(db: Session, identifier: str, password: str, address: str) -> Optional[User]:
+    """`authenticate` for the sign-in page. Email and username count as the same
+    account, or alternating between them would double the guesses."""
+    ident = (identifier or "").strip().lower()
+    known = by_email(db, ident) if "@" in ident else by_username(db, ident)
+    account = known.id if known is not None else ident[:254]
+    pairs = [(ratelimit.LOGIN_HERE, f"{account}|{address}"), (ratelimit.LOGIN_ACCOUNT, account), (ratelimit.LOGIN_ADDRESS, address)]
+    if not ratelimit.take(pairs):
+        log.warning("tg11: sign-in attempts limited (address=%s)", address)
+        raise TooMany
+    user = authenticate(db, identifier, password)
+    if user is not None:
+        ratelimit.give_back(pairs)
+    return user
 
 
 def create_session(db: Session, user: User, ua: str = "", ip: str = "", amr: str = "pwd") -> UserSession:
@@ -115,6 +147,19 @@ def issue_action(db: Session, user: User, action: str, ttl_min: int, payload: st
     return tok
 
 
+def void_actions(db: Session, user: User, *actions: str) -> None:
+    """Cancel links and codes that were sent but not used yet."""
+    for row in db.scalars(select(ActionToken).where(ActionToken.user_id == user.id, ActionToken.action.in_(actions), ActionToken.used_at.is_(None))):
+        row.used_at = utcnow()
+    db.flush()
+
+
+def peek_action(db: Session, action: str, token: str) -> Optional[ActionToken]:
+    """A live token, left unused."""
+    row = db.scalar(select(ActionToken).where(ActionToken.token_hash == hash_token(token or ""), ActionToken.action == action))
+    return None if row is None or row.used_at is not None or row.expires_at < utcnow() else row
+
+
 def consume_action(db: Session, action: str, token: str) -> Optional[User]:
     row = db.scalar(select(ActionToken).where(ActionToken.token_hash == hash_token(token or ""), ActionToken.action == action))
     if row is None or row.used_at is not None or row.expires_at < utcnow():
@@ -128,7 +173,8 @@ def send_mail(to: str, subject: str, body: str) -> bool:
     msg["From"], msg["To"], msg["Subject"] = settings.EMAIL_FROM, to, subject
     msg.set_content(body)
     if not settings.SMTP_HOST:
-        log.warning("SMTP not configured; mail to %s: %s\n%s", to, subject, body)
+        # the body carries live reset and verification links: only a developer's console may show it
+        log.warning("SMTP not configured; mail not sent: %s%s", subject, f"\n{body}" if settings.is_dev else "")
         return False
     try:
         with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=20) as s:
@@ -145,9 +191,11 @@ def send_mail(to: str, subject: str, body: str) -> bool:
 
 def send_verification(db: Session, user: User) -> None:
     tok = issue_action(db, user, "verify_email", 60 * 24)
+    db.commit()  # never hold SQLite's only write lock while talking to a mail server
     send_mail(user.email, f"{settings.TG11_SITE_NAME}: verify your email", f"Hi {user.username},\n\nConfirm your TG11 account email by opening:\n\n{settings.issuer}/verify/{tok}\n\nThe link is valid for 24 hours.\n")
 
 
 def send_reset(db: Session, user: User) -> None:
     tok = issue_action(db, user, "reset_password", 60)
+    db.commit()
     send_mail(user.email, f"{settings.TG11_SITE_NAME}: reset your password", f"Hi {user.username},\n\nReset your TG11 password within 60 minutes:\n\n{settings.issuer}/password/reset/{tok}\n\nIf you did not request this, ignore this email.\n")

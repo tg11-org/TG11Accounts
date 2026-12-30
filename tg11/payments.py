@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -31,7 +32,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .models import PaymentHold, PaymentMethod, User, utcnow
+from .models import ActionToken, PaymentHold, PaymentMethod, User, utcnow
+from .tokens import generate_token, hash_token
 
 log = logging.getLogger("tg11.payments")
 
@@ -124,7 +126,10 @@ class StripeProvider(PaymentProvider):
         return {"mode": "stripe_elements", "client_secret": si["client_secret"], "publishable_key": settings.STRIPE_PUBLISHABLE_KEY, "customer": customer}
 
     def complete_setup(self, db: Session, user: User, payload: Dict[str, Any]) -> PaymentMethod:
-        si = self._req("GET", f"/setup_intents/{payload.get('setup_intent', '')}")
+        setup_intent = str(payload.get("setup_intent") or "")
+        if not re.fullmatch(r"seti_[A-Za-z0-9_]+", setup_intent):  # it goes into a URL we call with the secret key
+            raise PaymentError("Card setup did not complete")
+        si = self._req("GET", f"/setup_intents/{setup_intent}")
         if si.get("status") != "succeeded" or si.get("metadata", {}).get("tg11_user_id") != user.id:
             raise PaymentError("Card setup did not complete")
         pm = self._req("GET", f"/payment_methods/{si['payment_method']}")
@@ -212,8 +217,12 @@ class PayPalProvider(PaymentProvider):
     def begin_setup(self, db: Session, user: User) -> Dict[str, Any]:
         if not settings.paypal_configured:
             raise PaymentError("PayPal is not configured on this server")
+        # Only the browser PayPal sends back learns this. Whoever started the setup
+        # knows the setup token, so without it they could have somebody else approve
+        # and then file that person's PayPal account under their own name.
+        state = generate_token()
         try:
-            data = self._setup_token()
+            data = self._setup_token(state)
         except PaymentError as exc:
             if "not allowed to vault" in str(exc).lower() or "not_enabled_to_vault" in str(exc).lower():
                 raise PaymentError("PayPal has not switched Vault on for this merchant account yet, so a PayPal account cannot be saved here. Ask PayPal support to enable saved payment methods, then try again.")
@@ -221,9 +230,11 @@ class PayPalProvider(PaymentProvider):
         approve = next((l.get("href", "") for l in data.get("links", []) if l.get("rel") in ("approve", "payer-action")), "")
         if not approve:
             raise PaymentError("PayPal did not offer an approval link")
+        db.add(ActionToken(user_id=user.id, action="paypal_setup", token_hash=hash_token(state), payload=str(data.get("id", "")), expires_at=utcnow() + timedelta(hours=1)))
+        db.flush()
         return {"mode": "redirect", "url": approve, "setup_token": data.get("id", "")}
 
-    def _setup_token(self) -> Dict[str, Any]:
+    def _setup_token(self, state: str) -> Dict[str, Any]:
         return self._req("POST", "/v3/vault/setup-tokens", {
             "payment_source": {"paypal": {
                 "usage_type": "MERCHANT",
@@ -233,7 +244,7 @@ class PayPalProvider(PaymentProvider):
                     "brand_name": settings.TG11_SITE_NAME,
                     "vault_instruction": "ON_CREATE_PAYMENT_TOKENS",
                     "shipping_preference": "NO_SHIPPING",
-                    "return_url": f"{settings.issuer}/wallet/paypal/complete",
+                    "return_url": f"{settings.issuer}/wallet/paypal/complete?state={state}",
                     "cancel_url": f"{settings.issuer}/wallet?err=PayPal+setup+was+cancelled",
                 },
             }},
@@ -243,6 +254,11 @@ class PayPalProvider(PaymentProvider):
         setup_token = str(payload.get("approval_token_id") or payload.get("setup_token") or "").strip()
         if not setup_token:
             raise PaymentError("PayPal setup was not completed")
+        row = db.scalar(select(ActionToken).where(ActionToken.token_hash == hash_token(str(payload.get("state") or "")), ActionToken.action == "paypal_setup"))
+        if row is None or row.user_id != user.id or row.payload != setup_token or row.used_at is not None or row.expires_at < utcnow():
+            raise PaymentError("PayPal setup has to be finished in the browser that started it. Please try again.")
+        row.used_at = utcnow()
+        db.flush()
         data = self._req("POST", "/v3/vault/payment-tokens", {"payment_source": {"token": {"id": setup_token, "type": "SETUP_TOKEN"}}})
         if not data.get("id"):
             raise PaymentError("PayPal did not return a saved account")
@@ -395,7 +411,9 @@ def place_hold(db: Session, user: User, client_id: str, amount: int, currency: s
 def capture_hold(db: Session, hold: PaymentHold, amount: Optional[int] = None) -> PaymentHold:
     if hold.status != "authorized":
         raise PaymentError(f"hold is {hold.status}")
-    amt = amount or hold.amount
+    amt = hold.amount if amount is None else amount
+    if amt <= 0:
+        raise PaymentError("amount must be positive (minor units)")
     if amt > hold.amount:
         raise PaymentError("cannot capture more than authorised")
     get_provider(hold.provider).capture(hold, amt)

@@ -26,7 +26,7 @@ def normalize_phone(raw: str) -> str:
 
 def send_sms(to: str, body: str) -> bool:
     if not settings.sms_configured:
-        log.warning("SMS not configured; would send to %s: %s", to, body)
+        log.warning("SMS not configured; message not sent%s", f" to {to}: {body}" if settings.is_dev else "")
         return False
     url = f"https://api.twilio.com/2010-04-01/Accounts/{settings.TWILIO_ACCOUNT_SID}/Messages.json"
     try:

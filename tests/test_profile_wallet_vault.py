@@ -217,6 +217,13 @@ def _paypal(monkeypatch, fake=None):
     return fake
 
 
+def _approve_paypal(client, fake, csrf):
+    """Start a setup and come back the way PayPal sends the browser back."""
+    client.post("/wallet/add/paypal", data={"csrf_token": csrf})
+    back = fake.calls[0][2]["payment_source"]["paypal"]["experience_context"]["return_url"]
+    client.get(back + "&approval_token_id=SETUP-1", follow_redirects=False)
+
+
 def test_paypal_account_is_saved_through_the_approval_round_trip(client, monkeypatch):
     fake = _paypal(monkeypatch)
     csrf = _login(client)
@@ -225,11 +232,11 @@ def test_paypal_account_is_saved_through_the_approval_round_trip(client, monkeyp
     assert "Continue to PayPal" in page.text
     assert "https://www.paypal.com/agreements/approve?ba_token=SETUP-1" in page.text
     context = fake.calls[0][2]["payment_source"]["paypal"]["experience_context"]
-    assert context["return_url"] == "http://accounts.test/wallet/paypal/complete"
+    assert context["return_url"].startswith("http://accounts.test/wallet/paypal/complete?state=")
     assert context["shipping_preference"] == "NO_SHIPPING"
 
     assert client.get("/wallet/paypal/complete", follow_redirects=False).headers["location"].endswith("err=PayPal+setup+was+not+completed")
-    r = client.get("/wallet/paypal/complete?approval_token_id=SETUP-1", follow_redirects=False)
+    r = client.get(context["return_url"] + "&approval_token_id=SETUP-1", follow_redirects=False)
     assert r.status_code == 303 and "msg=PayPal+account+added" in r.headers["location"]
 
     db = SessionLocal()
@@ -243,8 +250,7 @@ def test_paypal_account_is_saved_through_the_approval_round_trip(client, monkeyp
 
 def test_paypal_hold_is_authorised_captured_and_the_token_is_deleted_on_removal(client, monkeypatch):
     fake = _paypal(monkeypatch)
-    _login(client)
-    client.get("/wallet/paypal/complete?approval_token_id=SETUP-1", follow_redirects=False)
+    _approve_paypal(client, fake, _login(client))
 
     db = SessionLocal()
     user = db.scalar(select(User))
@@ -270,8 +276,7 @@ def test_paypal_hold_is_authorised_captured_and_the_token_is_deleted_on_removal(
 
 def test_paypal_holds_can_be_released_and_failures_are_reported_not_raised(client, monkeypatch):
     fake = _paypal(monkeypatch)
-    _login(client)
-    client.get("/wallet/paypal/complete?approval_token_id=SETUP-1", follow_redirects=False)
+    _approve_paypal(client, fake, _login(client))
     db = SessionLocal()
     user = db.scalar(select(User))
     method = db.scalar(select(PaymentMethod).where(PaymentMethod.provider == "paypal"))

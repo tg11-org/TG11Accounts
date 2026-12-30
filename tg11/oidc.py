@@ -8,7 +8,7 @@ import base64
 import hashlib
 import secrets
 import time
-from datetime import timedelta
+from datetime import timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives import serialization
@@ -30,6 +30,12 @@ ACR_SINGLE = "urn:tg11:1fa"
 ACR_MFA = "urn:tg11:2fa"
 
 SUPPORTED_SCOPES = ["openid", "profile", "email", "phone", "tg11.profile", "tg11.ai", "tg11.payments", "tg11.entitlements", "offline_access"]
+
+
+def _epoch(dt) -> int:
+    """The database holds naive UTC. `.timestamp()` alone would read it as the
+    server's local time and put auth_time hours out."""
+    return int(dt.replace(tzinfo=timezone.utc).timestamp())
 
 
 class OAuthError(Exception):
@@ -170,6 +176,7 @@ def redeem_code(db: Session, client: OAuthClient, code: str, redirect_uri: str, 
         # replay: revoke everything minted from this code's session for safety
         for t in db.scalars(select(Token).where(Token.session_id == row.session_id, Token.client_id == client.client_id, Token.revoked_at.is_(None))):
             t.revoked_at = utcnow()
+        db.commit()  # the error below rolls the request back, and the revocation with it
         raise OAuthError("invalid_grant", "authorization code already used")
     if row.expires_at < utcnow():
         raise OAuthError("invalid_grant", "authorization code expired")
@@ -182,16 +189,24 @@ def redeem_code(db: Session, client: OAuthClient, code: str, redirect_uri: str, 
             raise OAuthError("invalid_grant", "PKCE verification failed")
     elif not client.client_secret_hash:
         raise OAuthError("invalid_grant", "public clients must use PKCE")
+    elif code_verifier:
+        # the application used PKCE but the challenge never reached us: somebody removed it
+        raise OAuthError("invalid_grant", "code_verifier sent for a request that had no code_challenge")
+    sess = db.get(UserSession, row.session_id) if row.session_id else None
+    if row.session_id and (sess is None or sess.revoked_at is not None):
+        raise OAuthError("invalid_grant", "the sign-in this code came from has ended")
     return row
 
 
 # --- tokens -------------------------------------------------------------------
 
-def _mint(db: Session, kind: str, user_id: str, client_id: str, scope: str, session_id: str, ttl: int, parent_id: Optional[str] = None) -> str:
+def _mint(db: Session, kind: str, user_id: str, client_id: str, scope: str, session_id: str, ttl: int, parent_id: Optional[str] = None) -> Tuple[str, str]:
+    """(the token itself, its row id)"""
     raw = generate_token(32)
-    db.add(Token(kind=kind, token_hash=hash_token(raw), client_id=client_id, user_id=user_id, scope=scope, session_id=session_id, parent_id=parent_id, expires_at=utcnow() + timedelta(seconds=ttl)))
+    row = Token(kind=kind, token_hash=hash_token(raw), client_id=client_id, user_id=user_id, scope=scope, session_id=session_id, parent_id=parent_id, expires_at=utcnow() + timedelta(seconds=ttl))
+    db.add(row)
     db.flush()
-    return raw
+    return raw, row.id
 
 
 def user_claims(user: User, scopes: List[str]) -> Dict:
@@ -204,7 +219,7 @@ def user_claims(user: User, scopes: List[str]) -> Dict:
         claims["name"] = user.display_name or user.username
         claims["picture"] = user.avatar_url or None
         claims["website"] = user.website or None
-        claims["updated_at"] = int(user.updated_at.timestamp()) if user.updated_at else None
+        claims["updated_at"] = _epoch(user.updated_at) if user.updated_at else None
     if "phone" in scopes and user.phone:
         claims["phone_number"] = user.phone
         claims["phone_number_verified"] = user.phone_verified_at is not None
@@ -232,7 +247,7 @@ def id_token(db: Session, user: User, client: OAuthClient, scopes: List[str], no
     key = ensure_signing_key(db)
     now = int(time.time())
     methods = [m for m in (amr or "pwd").split() if m]
-    claims = {"iss": settings.issuer, "aud": client.client_id, "iat": now, "exp": now + settings.TG11_ID_TOKEN_TTL, "auth_time": int(auth_time.timestamp()),
+    claims = {"iss": settings.issuer, "aud": client.client_id, "iat": now, "exp": now + settings.TG11_ID_TOKEN_TTL, "auth_time": _epoch(auth_time),
               "amr": methods, "acr": ACR_MFA if ({"otp", "recovery"} & set(methods)) else ACR_SINGLE}
     if nonce:
         claims["nonce"] = nonce
@@ -242,8 +257,8 @@ def id_token(db: Session, user: User, client: OAuthClient, scopes: List[str], no
 
 def token_response(db: Session, user: User, client: OAuthClient, scopes: List[str], nonce: str, auth_time, session_id: str, with_refresh: bool, amr: str = "pwd") -> Dict:
     scope = " ".join(scopes)
-    refresh = _mint(db, "refresh", user.id, client.client_id, scope, session_id, settings.TG11_REFRESH_TOKEN_TTL) if with_refresh else None
-    access = _mint(db, "access", user.id, client.client_id, scope, session_id, settings.TG11_ACCESS_TOKEN_TTL)
+    refresh, refresh_id = _mint(db, "refresh", user.id, client.client_id, scope, session_id, settings.TG11_REFRESH_TOKEN_TTL) if with_refresh else (None, None)
+    access, _ = _mint(db, "access", user.id, client.client_id, scope, session_id, settings.TG11_ACCESS_TOKEN_TTL, parent_id=refresh_id)
     out = {"access_token": access, "token_type": "Bearer", "expires_in": settings.TG11_ACCESS_TOKEN_TTL, "scope": scope, "id_token": id_token(db, user, client, scopes, nonce, auth_time, amr)}
     if refresh:
         out["refresh_token"] = refresh
@@ -255,7 +270,7 @@ def refresh(db: Session, client: OAuthClient, refresh_token: str) -> Dict:
     if row is None or row.client_id != client.client_id or row.revoked_at is not None or row.expires_at < utcnow():
         raise OAuthError("invalid_grant", "refresh token invalid")
     user = db.get(User, row.user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.can_sign_in:
         raise OAuthError("invalid_grant", "user inactive")
     row.revoked_at = utcnow()  # rotation
     scopes = row.scope.split()
@@ -269,8 +284,10 @@ def resolve_access_token(db: Session, bearer: str) -> Tuple[User, Token]:
     if row is None or row.revoked_at is not None or row.expires_at < utcnow():
         raise OAuthError("invalid_token", "access token invalid", 401)
     user = db.get(User, row.user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.can_sign_in:
         raise OAuthError("invalid_token", "user inactive", 401)
+    if get_client(db, row.client_id) is None:
+        raise OAuthError("invalid_token", "application disabled", 401)
     return user, row
 
 
